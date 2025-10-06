@@ -1,0 +1,183 @@
+---
+- name: RHEL 9 Hardening Checklist
+  hosts: all
+  become: yes
+  tasks:
+    # RHEL-09-213040 - Disable kernel.core_pattern
+    - name: Ensure kernel.core_pattern is disabled
+      block:
+        - name: Check current kernel.core_pattern value
+          ansible.builtin.command: sysctl kernel.core_pattern
+          register: core_pattern
+          changed_when: false
+          failed_when: false
+
+        - name: Check if /lib/sysctl.d/50-coredump.conf exists
+          ansible.builtin.stat:
+            path: /lib/sysctl.d/50-coredump.conf
+          register: coredump_conf
+
+        - name: Create /lib/sysctl.d/50-coredump.conf if it does not exist
+          ansible.builtin.file:
+            path: /lib/sysctl.d/50-coredump.conf
+            state: touch
+            mode: '0644'
+          when: core_pattern.stdout.split('=')[1] != ' |/bin/false' and not coredump_conf.stat.exists
+
+        - name: Update kernel.core_pattern value
+          ansible.builtin.replace:
+            path: /lib/sysctl.d/50-coredump.conf
+            regexp: '^\s*kernel\.core_pattern\s*=.*'
+            replace: "kernel.core_pattern = |/bin/false"
+          when: core_pattern.stdout.split('=')[1] != ' |/bin/false'
+      tags: RHEL-09-213040
+
+    # RHEL-09-213080 - Restrict ptrace to descendant processes
+    - name: Ensure kernel.yama.ptrace_scope is set to 1
+      block:
+        - name: Check current kernel.yama.ptrace_scope value
+          ansible.builtin.command: sysctl kernel.yama.ptrace_scope
+          register: ptrace_scope
+          changed_when: false
+          failed_when: false
+
+        - name: Check if /lib/sysctl.d/10-default-yama-scope.conf exists
+          ansible.builtin.stat:
+            path: /lib/sysctl.d/10-default-yama-scope.conf
+          register: yama_conf
+
+        - name: Update kernel.yama.ptrace_scope value
+          ansible.builtin.replace:
+            path: /lib/sysctl.d/10-default-yama-scope.conf
+            regexp: '^\s*kernel\.yama\.ptrace_scope\s*=.*'
+            replace: "kernel.yama.ptrace_scope = 1"
+          when: ptrace_scope.stdout.split('=')[1] != ' 1' and yama_conf.stat.exists
+      tags: RHEL-09-213080
+
+    # RHEL-09-232020 - Library files must have mode 755 or less permissive
+    - name: Set mode 0755 for ds_agent library files
+      block:
+        - name: Check if ds_agent is installed
+          ansible.builtin.stat:
+            path: /opt/ds_agent
+          register: ds_agent
+
+        - name: Disable ds_agent self-protect
+          ansible.builtin.command: /opt/ds_agent/dsa_control --selfprotect=0
+          failed_when: false
+          when: ds_agent.stat.exists
+
+        - name: Set ds_agent service file mode to 0755
+          ansible.builtin.file:
+            path: /lib/systemd/system/ds_agent.service
+            mode: "0755"
+          when: ds_agent.stat.exists
+
+        - name: Enable ds_agent self-protect
+          ansible.builtin.command: /opt/ds_agent/dsa_control --selfprotect=1
+          failed_when: false
+          when: ds_agent.stat.exists
+      tags: RHEL-09-232020
+
+    # RHEL-09-232045 - Local initialization files must have mode 0740 or less permissive
+    - name: Set mode 0640 for root and skel init files
+      block:
+        - name: Find root and skel init files with mode more permissive than 0640
+          ansible.builtin.find:
+            paths:
+              - /root
+              - /etc/skel
+            patterns:
+              - .bash_logout
+              - .bash_profile
+              - .bashrc
+              - .cshrc
+              - .tcshrc
+              - .wget-hsts
+            file_type: file
+            recurse: false
+            permissions: 'u=rwx,g=rw,o=r'
+          register: init_files
+
+        - name: Set mode 0640 for root and skel init files
+          ansible.builtin.file:
+            path: "{{ item }}"
+            mode: "0640"
+          loop: "{{ init_files.files | map(attribute='path') | list }}"
+          when: init_files.matched > 0
+      tags: RHEL-09-232045
+
+    # RHEL-09-253050 - Use reverse-path filter for IPv4 network traffic
+    - name: Ensure reverse-path filter for IPv4 network traffic
+      block:
+          - name: Check current net.ipv4.conf.default.rp_filter value
+            ansible.builtin.command: sysctl net.ipv4.conf.default.rp_filter
+            register: rp_filter_default
+            changed_when: false
+
+          - name: Check if /lib/sysctl.d/50-default.conf exists
+            ansible.builtin.stat:
+              path: /lib/sysctl.d/50-default.conf
+            register: default_conf
+
+          - name: Enable reverse-path filter
+            ansible.builtin.replace:
+              path: /lib/sysctl.d/50-default.conf
+              regexp: '^\s*net\.ipv4\.conf\.default\.rp_filter\s*=.*'
+              replace: "net.ipv4.conf.default.rp_filter = 1"
+            when: rp_filter_default.stdout.split('=')[1] != ' 1' and default_conf.stat.exists
+      tags: RHEL-09-253050
+
+    # RHEL-09-251020 - Firewall deny-all, allow-by-exception policy
+    - name: Set firewall default zone to DROP
+      ansible.builtin.command: firewall-cmd --permanent --zone=public --set-target=DROP
+      when: ansible_facts.services['firewalld'].state == 'running'
+      tags: RHEL-09-251020
+
+    # RHEL-09-255055 - SSH daemon must use system-wide crypto policies
+    - name: Ensure sshd_config includes system-wide config
+      ansible.builtin.replace:
+        path: /etc/ssh/sshd_config
+        regexp: '^\s*Include\s.*'
+        replace: "Include /etc/ssh/sshd_config.d/*.conf"
+      tags: RHEL-09-255055
+
+    - name: Disable PasswordAuthentication in cloud-init config
+      ansible.builtin.replace:
+        path: /etc/ssh/sshd_config.d/50-cloud-init.conf
+        regexp: '^\s*PasswordAuthentication.*'
+        replace: "#PasswordAuthentication no"
+      tags: RHEL-09-255055
+
+    - name: Disable ChallengeResponseAuthentication in redhat config
+      ansible.builtin.replace:
+        path: /etc/ssh/sshd_config.d/50-redhat.conf
+        regexp: '^\s*ChallengeResponseAuthentication.*'
+        replace: "#ChallengeResponseAuthentication no"
+      tags: RHEL-09-255055
+
+    # RHEL-09-255065 - Implement DOD-approved encryption ciphers for SSH
+    - name: Set SSH ciphers in crypto policy
+      ansible.builtin.replace:
+        path: /etc/crypto-policies/back-ends/openssh.config
+        regexp: '^\s*Ciphers.*'
+        replace: "Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-ctr,aes128-gcm@openssh.com,aes128-ctr"
+      tags: RHEL-09-255065
+
+    # RHEL-09-255075 - SSH server must use FIPS 140-3 MACs
+    - name: Set SSH MACs in crypto policy
+      ansible.builtin.replace:
+        path: /etc/crypto-policies/back-ends/openssh.config
+        regexp: '^\s*MACs.*'
+        replace: "MACs +hmac-sha2-256-etm@openssh.com,hmac-sha1-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha1,umac-128@openssh.com,hmac-sha2-512"
+      tags: RHEL-09-255075
+
+    # RHEL-09-231080 - Ensure /boot/efi is mounted with noexec
+    - name: Ensure /boot/efi is mounted with noexec option (UUID lookup)
+      ansible.posix.mount:
+        path: /boot/efi
+        src: "UUID={{ lookup('ansible.builtin.pipe', 'findmnt -n -o UUID /boot/efi') }}"
+        fstype: vfat
+        opts: noexec,defaults
+        state: mounted
+      tags: RHEL-09-231080

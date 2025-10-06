@@ -1,0 +1,25 @@
+RHEL-09-255170 - RHEL 9 SSH daemon must be configured to use privilege separation.
+RHEL-09-411015 - RHEL 9 user account passwords must have a 60-day maximum password lifetime restriction.
+RHEL-09-412020 - RHEL 9 must enable a user session lock until that user re-establishes access using established identification and authentication procedures for command line sessions.
+RHEL-09-412025 - RHEL 9 must automatically lock command line user sessions after 15 minutes of inactivity.
+RHEL-09-412035 - RHEL 9 must automatically exit interactive command shell user sessions after 15 minutes of inactivity.
+RHEL-09-412055 - RHEL 9 must define default permissions for the bash shell.
+RHEL-09-412075 - RHEL 9 must display the date and time of the last successful account logon upon logon.
+RHEL-09-611010 - RHEL 9 must ensure the password complexity module in the system-auth file is configured for three retries or less.
+RHEL-09-611025 - RHEL 9 must not allow blank or null passwords.
+RHEL-09-611030 - RHEL 9 must configure the use of the pam_faillock.so module in the /etc/pam.d/system-auth file.
+RHEL-09-611035 - RHEL 9 must configure the use of the pam_faillock.so module in the /etc/pam.d/password-auth file.
+RHEL-09-611050 - RHEL 9 password-auth must be configured to use a sufficient number of hashing rounds.
+RHEL-09-611055 - RHEL 9 system-auth must be configured to use a sufficient number of hashing rounds.
+RHEL-09-611080 - RHEL 9 passwords must have a 24 hours minimum password lifetime restriction in /etc/shadow.
+RHEL-09-611085 - RHEL 9 must require users to provide a password for privilege escalation.
+RHEL-09-611095 - RHEL 9 passwords for new users must have a minimum of 15 characters.
+RHEL-09-631010 - RHEL 9, for PKI-based authentication, must validate certificates by constructing a certification path (which includes status information) to an accepted trust anchor.
+RHEL-09-631015 - RHEL 9 must map the authenticated identity to the user or group account for PKI-based authentication.
+RHEL-09-652035 - RHEL 9 must be configured to offload audit records onto a different system from the system being audited via syslog.
+RHEL-09-652055 - RHEL 9 must be configured to forward audit records via TCP to a different system or media from the system being audited via rsyslog.
+RHEL-09-653080 - RHEL 9 audit logs must be group-owned by root or by a restricted logging group to prevent unauthorized read access.
+RHEL-09-653090 - RHEL 9 audit logs file must have mode 0600 or less permissive to prevent unauthorized access to the audit log.
+RHEL-09-653125 - RHEL 9 must have mail aliases to notify the information system security officer (ISSO) and system administrator (SA) (at a minimum) in the event of an audit processing failure.
+RHEL-09-654270 - RHEL 9 audit system must protect logon UIDs from unauthorized change.
+RHEL-09-672025 - RHEL 9 must use mechanisms meeting the requirements of applicable federal laws, executive orders, directives, policies, regulations, standards, and guidance for authentication to a cryptographic module.

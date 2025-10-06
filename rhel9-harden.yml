@@ -1,0 +1,734 @@
+---
+- name: RHEL 9 Hardening Checklist
+  hosts: localhost
+  gather_facts: true
+  become: true
+  tasks:
+    # RHEL-09-255170 - SSH daemon must be configured to use privilege separation
+    - name: Configure privilege escalation
+      block:
+        - name: Check SSH privilege separation
+          ansible.builtin.shell: "grep '^UsePrivilegeSeparation yes' /etc/ssh/sshd_config"
+          register: ssh_privsep
+          changed_when: false
+          failed_when: false
+        - name: Ensure SSH privilege separation is enabled
+          ansible.builtin.lineinfile:
+            path: /etc/ssh/sshd_config
+            regexp: '^UsePrivilegeSeparation'
+            line: 'UsePrivilegeSeparation yes'
+            state: present
+          when: ssh_privsep.rc != 0
+      tags: RHEL-09-255170
+    # RHEL-09-412020 - Enable user session lock until re-authentication
+    # RHEL-09-412025 - Automatically lock sessions after 15 minutes inactivity
+    - name: Update Tmux settings
+      block:
+        - name: Check for tmux file
+          ansible.builtin.stat:
+            path: /etc/tmux.conf
+          register: tmux_file_chk
+        - name: Create a tmux config file
+          ansible.builtin.file:
+            path: /etc/tmux.conf
+            state: touch
+            owner: root
+            group: root
+            mode: 0755
+          when: tmux_file_chk.stat.exists is not defined
+        - name: Enable session lock until re-authentication
+          ansible.builtin.lineinfile:
+            path: /etc/tmux.conf
+            line: "{{ item }}"
+            state: present
+          loop:
+            - 'set -g lock-command vlock'
+            - 'bind X lock-session'
+            - 'set -g lock-after-time 900'
+      tags:
+        - RHEL-09-412020
+        - RHEL-09-412025
+    # RHEL-09-412035 - Automatically exit interactive sessions after 15 minutes inactivity
+    - name: Configure interactive inactivity session
+      block:
+        - name: Get status of tmout script
+          ansible.builtin.stat:
+            path: /etc/profile.d/tmout.sh
+          register: tmout_sts
+        - name: Check autologout for shell sessions
+          ansible.builtin.shell: egrep 'declare -xr TMOUT=900' /etc/profile.d/tmout.sh
+          register: tmout_chk
+          changed_when: false
+          failed_when: false
+          when: tmout_sts.sts.isreg is defined
+        - name: Set autologout for shell sessions
+          ansible.builtin.lineinfile:
+            path: /etc/profile.d/tmout.sh
+            line: 'declare -xr TMOUT=900'
+            state: present
+          when: tmout_sts.sts.isreg is defined and tmout_chk.rc != 0
+        - name: Create autologout file for shell sessions
+          ansible.builtin.blockinfile:
+            path: /etc/profile.d/tmout.sh
+            create: true
+            block: |
+              #!/bin/bash
+              declare -xr TMOUT=900
+          when: tmout_sts.sts.isreg is not defined
+      tags: RHEL-09-412035
+    # RHEL-09-412055 - Define default permissions for bash shell
+    - name: Define default shell permissions
+      block:
+        - name: Check umask for bash shell
+          ansible.builtin.command: grep '^umask 077' /etc/bashrc
+          register: umask_check
+          changed_when: false
+          failed_when: false
+        - name: Set umask for bash shell
+          ansible.builtin.lineinfile:
+            path: /etc/bashrc
+            regexp: '^umask'
+            line: 'umask 077'
+            state: present
+          when: umask_check.rc != 0
+      tags: RHEL-09-412055
+    # RHEL-09-412075 - Display last logon date/time
+    - name: Display last login information
+      block:
+        - name: Check lastlog display
+          ansible.builtin.shell: egrep 'session required pam_lastlog.so showfailed' /etc/pam.d/postlogin
+          register: lastlog_check
+          changed_when: false
+          failed_when: false
+        - name: Display last logon date/time
+          community.general.pamd:
+            name: postlogin
+            type: session
+            control: required
+            module_path: pam_lastlog.so
+            module_arguments: showfailed
+          when: lastlog_check.rc != 0
+      tags: RHEL-09-412075
+    # RHEL-09-611010 - Password complexity module retries
+    - name: Set password complexity retries to 3 or less
+      community.general.pamd:
+        name: "{{ item }}"
+        type: password
+        control: requisite
+        module_path: pam_pwquality.so
+        module_arguments: 'retry=3'
+      loop:
+        - system-auth
+        - password-auth
+      tags: RHEL-09-611010
+    # RHEL-09-611025 - Do not allow blank/null passwords
+    - name: Remove null passwords
+      block:
+        - name: Search for nullok in system-auth
+          ansible.builtin.shell: "grep 'nullok' /etc/pam.d/system-auth | awk '{print $1}'"
+          changed_when: false
+          register: sys_nullok_chk
+        - name: Ensure blank/null passwords are not allowed
+          community.general.pamd:
+            name: system-auth
+            type: "{{ item }}"
+            control: required
+            module_path: pam_unix.so
+            module_arguments: 'nullok'
+            state: args_absent
+          loop: "{{ sys_nullok_chk['stdout_lines'] }}"
+          when: sys_nullok_chk.rc != 0
+        - name: Search for nullok in password-auth
+          ansible.builtin.shell: "grep 'nullok' /etc/pam.d/password-auth | awk '{print $1}'"
+          changed_when: false
+          register: pwd_nullok_chk
+        - name: Ensure blank/null passwords are not allowed
+          community.general.pamd:
+            name: password-auth
+            type: "{{ item }}"
+            control: required
+            module_path: pam_unix.so
+            module_arguments: 'nullok'
+            state: args_absent
+          loop: "{{ pwd_nullok_chk['stdout_lines'] }}"
+          when: pwd_nullok_chk.rc != 0
+      tags: RHEL-09-611025
+    # RHEL-09-611030/611035 - Use pam_faillock.so
+    - name: Configure pam_faillock.so
+      community.general.pamd:
+        name: "{{ item.sname }}"
+        type: "{{ item.sauth }}"
+        control: "{{ item.scont }}"
+        module_path: "{{ item.spath }}"
+        module_arguments: "{{ item.sarg }}"
+      loop:
+        - { sname: 'system-auth', sauth: 'auth', scont: 'required', spath: 'pam_faillock.so', sarg: 'preauth,authfail' }
+        - { sname: 'system-auth', sauth: 'account', scont: 'required', spath: 'pam_faillock.so', sarg: '' }
+        - { sname: 'password-auth', sauth: 'auth', scont: 'required', spath: 'pam_faillock.so', sarg: 'preauth,authfail' }
+        - { sname: 'password-auth', sauth: 'account', scont: 'required', spath: 'pam_faillock.so', sarg: '' }
+      tags:
+        - RHEL-09-611030
+        - RHEL-09-611035
+    # RHEL-09-611050/611055 - password-auth and system-auth hashing rounds
+    - name: Set password-auth and system-auth hashing rounds
+      community.general.pamd:
+        name: "{{ item }}"
+        type: password
+        control: sufficient
+        module_path: pam_unix.so
+        module_arguments: 'sha512,rounds=5000'
+        state: args_present
+      loop:
+        - password-auth
+        - system-auth
+      tags: RHEL-09-611050
+    # RHEL-09-611085 - Require password for privilege escalation
+    - name: Require password for privilege escalation
+      ansible.builtin.lineinfile:
+        path: /etc/sudoers
+        regexp: '^%wheel'
+        line: '%wheel ALL=(ALL) ALL'
+        state: present
+      tags: RHEL-09-611085
+    # RHEL-09-611095 - Passwords for new users must have minimum 15 characters
+    - name: Set minimum password length for new users
+      ansible.builtin.lineinfile:
+        path: /etc/login.defs
+        regexp: '^PASS_MIN_LEN'
+        line: 'PASS_MIN_LEN 15'
+        state: present
+      tags: RHEL-09-611095
+    # RHEL-09-653080 - Audit logs group-owned by root or restricted group
+    - name: Ensure audit logs are group-owned by root
+      ansible.builtin.file:
+        path: /var/log/audit
+        group: root
+      tags: RHEL-09-653080
+    # RHEL-09-653090 - Audit logs file mode 0600 or less permissive
+    - name: Set audit log file mode to 0600
+      ansible.builtin.file:
+        path: /var/log/audit/audit.log
+        mode: '0600'
+      tags: RHEL-09-653090
+    # RHEL-09-653125 - Mail aliases for ISSO and SA on audit failure
+    - name: Create mail aliases for audit
+      block:
+        - name: Set mail aliases for isso
+          ansible.builtin.lineinfile:
+            path: /etc/aliases
+            regexp: '^root:'
+            line: 'root: isso'
+            state: present
+          register: isso_alias
+        - name: Update all aliases
+          ansible.builtin.shell: sudo newaliases
+          when: isso_alias.changed
+      tags: RHEL-09-653125
+    # RHEL-09-654270 - Protect logon UIDs from unauthorized change
+    - name: Protect logon UIDs
+      ansible.builtin.lineinfile:
+        path: /etc/audit/rules.d/audit.rules
+        line: '--loginuid-immutable'
+        state: present
+      tags: RHEL-09-654270
+    # RHEL-09-231080 - Ensure /boot/efi is mounted with noexec option
+    - name: Add noexec option to /boot/efi device
+      ansible.posix.mount:
+        path: /boot/efi
+        src: "UUID={{ lookup('ansible.builtin.pipe', 'findmnt -n -o UUID /boot/efi') }}"
+        fstype: vfat
+        opts: defaults,uid=0,gid=0,umask=077,shortname=winnt,nosuid,nodev,noexec
+        state: present
+      tags: RHEL-09-231080
+    # RHEL-09-252020 - Compare Internal System Clocks Every 24 Hours
+    - name: Add Pool to chrony configuration file
+      ansible.builtin.lineinfile:
+        path: /etc/chrony.conf
+        line: pool 0.us.pool.ntp.mil iburst maxpoll 16 noselect
+        state: present
+      tags: RHEL-09-252020
+- name: RHEL 9 Hardening Checklist
+---
+- hosts: localhost
+  gather_facts: true
+  become: true
+  tasks:
+# RHEL-09-255170 - SSH daemon must be configured to use privilege separation
+- name: Confgure privilege escalation
+block:
+- name: Check SSH privilege separation
+ansible.builtin.shell: "grep '^UsePrivilegeSeparation yes' /etc/ssh/sshd_config"
+register: ssh_privsep
+changed_when: false
+failed_when: false
+
+- name: Ensure SSH privilege separation is enabled
+ansible.builtin.lineinfile:
+path: /etc/ssh/sshd_config
+regexp: '^UsePrivilegeSeparation'
+line: 'UsePrivilegeSeparation yes'
+state: present
+when: ssh_privsep.rc != 0
+tags: RHEL-09-255170
+
+# RHEL-09-412020 - Enable user session lock until re-authentication
+# RHEL-09-412025 - Automatically lock sessions after 15 minutes inactivity
+- name: Update Tmux settings
+block:
+- name: Check for tmux file
+ansible.builtin.stat:
+path: /etc/tmux.conf
+register: tmux_file_chk
+- name: Create a tmux config file
+ansible.builtin.file:
+path: /etc/tmux.conf
+state: touch
+owner: root
+group: root
+mode: 0755
+when: tmux_file_chk.stat.exists is not defined
+- name: Enable session lock until re-authentication
+ansible.builtin.lineinfile:
+path: /etc/tmux.conf
+line: "{{ item }}"
+state: present
+loop:
+- 'set -g lock-command vlock'
+- 'bind X lock-session'
+- 'set -g lock-after-time 900'
+tags:
+- RHEL-09-412020
+- RHEL-09-412025
+
+# RHEL-09-412035 - Automatically exit interactive sessions after 15 minutes inactivity
+- name: Configure interactive inactivity session
+block:
+- name: Get status of tmout script
+ansible.builtin.stat:
+path: /etc/profile.d/tmout.sh
+register: tmout_sts
+
+- name: Check autologout for shell sessions
+ansible.builtin.shell: egrep 'declare -xr TMOUT=900' /etc/profile.d/tmout.sh
+register: tmout_chk
+changed_when: false
+failed_when: false
+when: tmout_sts.sts.isreg is defined
+
+- name: Set autologout for shell sessions
+ansible.builtin.lineinfile:
+path: /etc/profile.d/tmout.sh
+line: 'declare -xr TMOUT=900'
+state: present
+when: tmout_sts.sts.isreg is defined and tmout_chk.rc != 0
+
+- name: Create autologout file for shell sessions
+ansible.builtin.blockinfile:
+path: /etc/profile.d/tmout.sh
+create: true
+block: |
+#!/bin/bash
+declare -xr TMOUT=900
+when: tmout_sts.sts.isreg is not defined
+tags: RHEL-09-412035
+
+# RHEL-09-412055 - Define default permissions for bash shell
+- name: Define default shell permissions
+block:
+- name: Check umask for bash shell
+ansible.builtin.command: grep '^umask 077' /etc/bashrc
+register: umask_check
+changed_when: false
+failed_when: false
+
+- name: Set umask for bash shell
+ansible.builtin.lineinfile:
+path: /etc/bashrc
+regexp: '^umask'
+line: 'umask 077'
+state: present
+when: umask_check.rc != 0
+tags: RHEL-09-412055
+
+# RHEL-09-412075 - Display last logon date/time
+- name: Display last login information
+block:
+- name: Check lastlog display
+ansible.builtin.shell: egrep 'session required pam_lastlog.so showfailed' /etc/pam.d/postlogin
+register: lastlog_check
+changed_when: false
+failed_when: false
+
+- name: Display last logon date/time
+community.general.pamd:
+name: postlogin
+type: session
+control: required
+module_path: pam_lastlog.so
+module_arguments: showfailed
+when: lastlog_check.rc != 0
+tags: RHEL-09-412075
+
+# RHEL-09-611010 - Password complexity module retries
+- name: Set password complexity retries to 3 or less
+community.general.pamd:
+name: "{{ item }}"
+type: password
+control: requisite
+module_path: pam_pwquality.so
+module_arguments: 'retry=3'
+new_control: required
+loop:
+- system-auth
+- password-auth
+tags: RHEL-09-611010
+
+# RHEL-09-611025 - Do not allow blank/null passwords
+- name: Remove null passwords
+block:
+- name: Search for nullok im system-auth
+ansible.builtin.shell: "grep 'nullok' /etc/pam.d/system-auth | awk '{print $1}'"
+changed_when: false
+register: sys_nullok_chk
+- name: Ensure blank/null passwords are not allowed
+community.general.pamd:
+name: system-auth
+type: "{{ item }}"
+control: required
+module_path: pam_unix.so
+module_arguments: 'nullok'
+state: args_absent
+loop: "{{ sys_nullok_chk['stdout_lines'] }}"
+when: sys_nullok_chk.rc != 0
+
+- name: Search for nullok im password-auth
+ansible.builtin.shell: "grep 'nullok' /etc/pam.d/password-auth | awk '{print $1}'"
+changed_when: false
+register: pwd_nullok_chk
+- name: Ensure blank/null passwords are not allowed
+community.general.pamd:
+name: password-auth
+type: "{{ item }}"
+control: required
+module_path: pam_unix.so
+module_arguments: 'nullok'
+state: args_absent
+loop: "{{ pwd_nullok_chk['stdout_lines'] }}"
+when: pwd_nullok_chk.rc != 0
+tags: RHEL-09-611025
+
+# RHEL-09-611030 - Use pam_faillock.so in system-auth
+- name: Configure pam_faillock.so in system-auth
+community.general.pamd:
+name: "{{ item.sname }}"
+type: "{{ item.sauth }}"
+control: "{{ item.scont }}"
+module_path: "{{ item.spath }}"
+module_arguments: "{{ item.sarg }}"
+loop:
+- { sname: 'system-auth', sauth: 'auth', scont: 'required', spath: 'pam_faillock.so', sarg: 'preauth,authfail' }
+- { sname: 'system-auth', sauth: 'account', scont: 'required', spath: 'pam_faillock.so', sarg: '' }
+- { sname: 'password-auth', sauth: 'auth', scont: 'required', spath: 'pam_faillock.so', sarg: 'preauth,authfail' }
+- { sname: 'password-auth', sauth: 'account', scont: 'required', spath: 'pam_faillock.so', sarg: '' }
+tags:
+- RHEL-09-611030
+- RHEL-09-611035
+
+# RHEL-09-611050/611055 - password-auth and system-auth hashing rounds
+- name: Set password-auth hashing rounds
+community.general.pamd:
+name: password-auth
+type: password
+control: sufficient
+module_path: pam_unix.so
+module_arguments: 'sha512,rounds=5000'
+state: args_present
+loop:
+- password-auth
+- system-auth
+tags: RHEL-09-611050
+
+# RHEL-09-611085 - Require password for privilege escalation. This affects the ec2-user
+- name: Require password for privilege escalation
+ansible.builtin.lineinfile:
+path: /etc/sudoers
+regexp: '^%wheel'
+line: '%wheel ALL=(ALL) ALL'
+state: present
+tags: RHEL-09-611085
+
+# RHEL-09-611095 - Passwords for new users must have minimum 15 characters
+- name: Set minimum password length for new users
+ansible.builtin.lineinfile:
+path: /etc/login.defs
+regexp: '^PASS_MIN_LEN'
+line: 'PASS_MIN_LEN 15'
+state: present
+tags: RHEL-09-611095
+
+# RHEL-09-653080 - Audit logs group-owned by root or restricted group
+- name: Ensure audit logs are group-owned by root
+ansible.builtin.file:
+path: /var/log/audit
+group: root
+tags: RHEL-09-653080
+
+# RHEL-09-653090 - Audit logs file mode 0600 or less permissive
+- name: Set audit log file mode to 0600
+ansible.builtin.file:
+path: /var/log/audit/audit.log
+mode: '0600'
+tags: RHEL-09-653090
+
+# RHEL-09-653125 - Mail aliases for ISSO and SA on audit failure
+- name: Create mail aliases for audit
+block:
+- name: Set mail aliases for isso
+ansible.builtin.lineinfile:
+path: /etc/aliases
+regexp: '^root:'
+line: 'root: isso'
+state: present
+register: isso_alias
+
+- name: Update all aliases
+ansible.builtin.shell: sudo newaliases
+when: isso_alias.changed
+tags: RHEL-09-653125
+
+# RHEL-09-654270 - Protect logon UIDs from unauthorized change
+- name: Protect logon UIDs
+ansible.builtin.lineinfile:
+path: /etc/audit/rules.d/audit.rules
+line: '--loginuid-immutable'
+state: present
+tags: RHEL-09-654270
+
+## RHEL-09-672025 - Use mechanisms for authentication to cryptographic module
+#- name: Authentication to cryptographic module
+# block:
+# - name: Get Status of frontend crypto file
+# ansible.builtin.stat:
+# path: /etc/crypto-policies/back-ends/krb5.config
+# register: frontend_crypto_sts
+#
+# - name: Config Kerberos for system crypto policy
+# ansible.builtin.file:
+# src: /usr/share/crypto-policies/FIPS/krb5.txt
+# dest: /etc/crypto-policies/back-ends/krb5.config
+# owner: root
+# group: root
+# state: link
+# when: frontend_crypto_sts.stat.islnk == false
+# tags: RHEL-09-672025
+#RHEL-09-412030 - RHEL 9 must prevent users from disabling session control mechanisms
+- name: Prevent Disabling Session Control
+block:
+- name: Check Status of /etc/shells file
+ansible.builtin.shell: "grep -w 'tmux' /etc/shells"
+failed_when: false
+changed_when: false
+register: shell_files_chk
+
+- name: Add tmux setting if it's not present
+ansible.builtin.lineinfile:
+path: /etc/shells
+line: tmux
+state: present
+when: shell_files_chk.rc != 0
+
+- name: Remove the proper tmux executables to /etc/shells
+ansible.builtin.lineinfile:
+path: /etc/shells
+line: "{{ item }}"
+state: absent
+loop:
+- /usr/bin/tmux
+- /bin/tmux'
+tags: RHEL-09-412030
+
+# RHEL-09-213040 - Disable kernel.core_pattern
+- name: Ensure kernel.core_pattern is disabled
+block:
+- name: Check current kernel.core_pattern value
+ansible.builtin.command: sysctl kernel.core_pattern
+register: core_pattern
+changed_when: false
+failed_when: false
+
+- name: Check if /lib/sysctl.d/50-coredump.conf exists
+ansible.builtin.stat:
+path: /lib/sysctl.d/50-coredump.conf
+register: coredump_conf
+
+- name: Create /lib/sysctl.d/50-coredump.conf if it does not exist
+ansible.builtin.file:
+path: /lib/sysctl.d/50-coredump.conf
+state: touch
+mode: '0644'
+when: core_pattern.stdout.split('=')[1] != ' |/bin/false' and not coredump_conf.stat.exists
+
+- name: Update kernel.core_pattern value
+ansible.builtin.replace:
+path: /lib/sysctl.d/50-coredump.conf
+regexp: '^\s*kernel\.core_pattern\s*=.*'
+replace: "kernel.core_pattern = |/bin/false"
+when: core_pattern.stdout.split('=')[1] != ' |/bin/false'
+tags: RHEL-09-213040
+
+# RHEL-09-213080 - Restrict ptrace to descendant processes
+- name: Ensure kernel.yama.ptrace_scope is set to 1
+block:
+- name: Check current kernel.yama.ptrace_scope value
+ansible.builtin.command: sysctl kernel.yama.ptrace_scope
+register: ptrace_scope
+changed_when: false
+failed_when: false
+
+- name: Check if /lib/sysctl.d/10-default-yama-scope.conf exists
+ansible.builtin.stat:
+path: /lib/sysctl.d/10-default-yama-scope.conf
+register: yama_conf
+
+- name: Update kernel.yama.ptrace_scope value
+ansible.builtin.replace:
+path: /lib/sysctl.d/10-default-yama-scope.conf
+regexp: '^\s*kernel\.yama\.ptrace_scope\s*=.*'
+replace: "kernel.yama.ptrace_scope = 1"
+when: ptrace_scope.stdout.split('=')[1] != ' 1' and yama_conf.stat.exists
+tags: RHEL-09-213080
+
+# RHEL-09-232020 - Library files must have mode 755 or less permissive
+- name: Set mode 0755 for ds_agent library files
+block:
+- name: Check if ds_agent is installed
+ansible.builtin.stat:
+path: /opt/ds_agent
+register: ds_agent
+
+- name: Disable ds_agent self-protect
+ansible.builtin.command: /opt/ds_agent/dsa_control --selfprotect=0
+failed_when: false
+when: ds_agent.stat.exists
+
+- name: Set ds_agent service file mode to 0755
+ansible.builtin.file:
+path: /lib/systemd/system/ds_agent.service
+mode: "0755"
+when: ds_agent.stat.exists
+
+- name: Enable ds_agent self-protect
+ansible.builtin.command: /opt/ds_agent/dsa_control --selfprotect=1
+failed_when: false
+when: ds_agent.stat.exists
+tags: RHEL-09-232020
+
+# RHEL-09-232045 - Local initialization files must have mode 0740 or less permissive
+- name: Set mode 0640 for root and skel init files
+block:
+- name: Find root and skel init files with mode more permissive than 0640
+ansible.builtin.find:
+paths:
+- /root
+- /etc/skel
+patterns:
+- .bash_logout
+- .bash_profile
+- .bashrc
+- .cshrc
+- .tcshrc
+- .wget-hsts
+file_type: file
+recurse: false
+mode: '0740'
+register: init_files
+
+- name: Set mode 0640 for root and skel init files
+ansible.builtin.file:
+path: "{{ item }}"
+mode: "0640"
+loop: "{{ init_files.files | map(attribute='path') | list }}"
+when: init_files.matched > 0
+tags: RHEL-09-232045
+
+# RHEL-09-253050 - Use reverse-path filter for IPv4 network traffic
+- name: Ensure reverse-path filter for IPv4 network traffic
+block:
+- name: Check current net.ipv4.conf.default.rp_filter value
+ansible.builtin.command: sysctl net.ipv4.conf.default.rp_filter
+register: rp_filter_default
+changed_when: false
+
+- name: Check if /lib/sysctl.d/50-default.conf exists
+ansible.builtin.stat:
+path: /lib/sysctl.d/50-default.conf
+register: default_conf
+
+- name: Enable reverse-path filter
+ansible.builtin.replace:
+path: /lib/sysctl.d/50-default.conf
+regexp: '^\s*net\.ipv4\.conf\.default\.rp_filter\s*=.*'
+replace: "net.ipv4.conf.default.rp_filter = 1"
+when: rp_filter_default.stdout.split('=')[1] != ' 1' and default_conf.stat.exists
+tags: RHEL-09-253050
+
+# RHEL-09-251020 - Firewall deny-all, allow-by-exception policy
+#- name: Set firewall default zone to DROP
+# ansible.builtin.command: firewall-cmd --permanent --zone=public --set-target=DROP
+# when: ansible_facts.services['firewalld'].state == 'running'
+# tags: RHEL-09-251020
+
+# RHEL-09-255055 - SSH daemon must use system-wide crypto policies
+- name: Ensure sshd_config includes system-wide config
+ansible.builtin.replace:
+path: /etc/ssh/sshd_config
+regexp: '^\s*Include\s.*'
+replace: "Include /etc/ssh/sshd_config.d/*.conf"
+tags: RHEL-09-255055
+
+- name: Disable PasswordAuthentication in cloud-init config
+ansible.builtin.replace:
+path: /etc/ssh/sshd_config.d/50-cloud-init.conf
+regexp: '^\s*PasswordAuthentication.*'
+replace: "#PasswordAuthentication no"
+tags: RHEL-09-255055
+
+- name: Disable ChallengeResponseAuthentication in redhat config
+ansible.builtin.replace:
+path: /etc/ssh/sshd_config.d/50-redhat.conf
+regexp: '^\s*ChallengeResponseAuthentication.*'
+replace: "#ChallengeResponseAuthentication no"
+tags: RHEL-09-255055
+
+# RHEL-09-255065 - Implement DOD-approved encryption ciphers for SSH
+- name: Set SSH ciphers in crypto policy
+ansible.builtin.replace:
+path: /etc/crypto-policies/back-ends/openssh.config
+regexp: '^\s*Ciphers.*'
+replace: "Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com,aes256-ctr,aes128-gcm@openssh.com,aes128-ctr"
+tags: RHEL-09-255065
+
+# RHEL-09-255075 - SSH server must use FIPS 140-3 MACs
+- name: Set SSH MACs in crypto policy
+ansible.builtin.replace:
+path: /etc/crypto-policies/back-ends/openssh.config
+regexp: '^\s*MACs.*'
+replace: "MACs +hmac-sha2-256-etm@openssh.com,hmac-sha1-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha2-256,hmac-sha1,umac-128@openssh.com,hmac-sha2-512"
+tags: RHEL-09-255075
+
+# RHEL-09-231080 - Ensure /boot/efi is mounted with noexec option
+- name: Add noexec option to /boot/efi device
+ansible.posix.mount:
+path: /boot/efi
+src: "UUID={{ lookup('ansible.builtin.pipe', 'findmnt -n -o UUID /boot/efi') }}"
+fstype: vfat
+opts: defaults,uid=0,gid=0,umask=077,shortname=winnt,nosuid,nodev,noexec
+state: present
+tags: RHEL-09-231080
+
+# RHEL-09-252020 - Compare Internal System Clocks Every 24 Hours
+- name: Add Pool to chrony configuration file
+ansible.builtin.lineinfile:
+path: /etc/chrony.conf
+line: pool 0.us.pool.ntp.mil ibust maxpoll 16 noselect
+state: present
